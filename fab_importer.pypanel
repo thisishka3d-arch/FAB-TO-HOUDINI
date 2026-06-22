@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<pythonPanelDocument>
+  <interface name="fab_importer" label="FAB Importer" icon="MISC_python"
+             help_url="" showNetworkNavigationBar="false"
+             showInPaneTabMenu="true">
+    <script><![CDATA[
+"""
+FAB Importer -- Python Panel front end for fab_to_houdini.py
+
+Requires fab_to_houdini.py on Houdini's Python path, e.g. in
+   $HOUDINI_USER_PREF_DIR/python3.11libs/fab_to_houdini.py
+"""
+import os
+import importlib
+
+import hou
+from hutil.Qt import QtCore, QtWidgets
+
+
+def _load_lib(status_label):
+    """Import (and hot-reload) the worker module, with a friendly error."""
+    try:
+        import fab_to_houdini
+        importlib.reload(fab_to_houdini)
+        return fab_to_houdini
+    except Exception as e:
+        status_label.setText(
+            "Couldn't import fab_to_houdini.py. Put it in "
+            "$HOUDINI_USER_PREF_DIR/python3.11libs/  ({})".format(e))
+        return None
+
+
+class FabImporterPanel(QtWidgets.QWidget):
+    def __init__(self):
+        super(FabImporterPanel, self).__init__()
+        form = QtWidgets.QVBoxLayout(self)
+        form.setContentsMargins(10, 10, 10, 10)
+        form.setSpacing(8)
+
+        title = QtWidgets.QLabel("FAB / Megascans \u2192 Houdini (Redshift)")
+        title.setStyleSheet("font-weight: bold; font-size: 14px;")
+        form.addWidget(title)
+
+        # --- JSON path row ---------------------------------------------------
+        path_row = QtWidgets.QHBoxLayout()
+        path_row.addWidget(QtWidgets.QLabel("Asset JSON:"))
+        self.path_field = QtWidgets.QLineEdit()
+        self.path_field.setPlaceholderText("Pick the asset's .json file\u2026")
+        path_row.addWidget(self.path_field, 1)
+        browse = QtWidgets.QPushButton("Browse\u2026")
+        browse.clicked.connect(self.on_browse)
+        path_row.addWidget(browse)
+        form.addLayout(path_row)
+
+        # --- options row -----------------------------------------------------
+        opts = QtWidgets.QHBoxLayout()
+
+        opts.addWidget(QtWidgets.QLabel("LOD:"))
+        self.lod_spin = QtWidgets.QSpinBox()
+        self.lod_spin.setRange(0, 3)
+        self.lod_spin.setValue(1)
+        self.lod_spin.setToolTip("Mesh LOD to import (0 = heaviest)")
+        opts.addWidget(self.lod_spin)
+
+        opts.addSpacing(12)
+        opts.addWidget(QtWidgets.QLabel("Scale:"))
+        self.scale_spin = QtWidgets.QDoubleSpinBox()
+        self.scale_spin.setDecimals(3)
+        self.scale_spin.setRange(0.001, 1000.0)
+        self.scale_spin.setSingleStep(0.01)
+        self.scale_spin.setValue(0.01)
+        self.scale_spin.setToolTip("Object-level uniform scale")
+        opts.addWidget(self.scale_spin)
+
+        opts.addSpacing(12)
+        opts.addWidget(QtWidgets.QLabel("Cutout:"))
+        self.opacity_combo = QtWidgets.QComboBox()
+        self.opacity_combo.addItems(["Auto", "On", "Off"])
+        self.opacity_combo.setToolTip(
+            "Opacity sprite cutout. Auto decides from the JSON (Open mesh + "
+            "opacity map); On/Off force it.")
+        opts.addWidget(self.opacity_combo)
+
+        opts.addSpacing(12)
+        self.separate_chk = QtWidgets.QCheckBox("Separate variants")
+        self.separate_chk.setToolTip(
+            "One geo container per variation (for object-level instancers) "
+            "instead of a single merged library.")
+        opts.addWidget(self.separate_chk)
+
+        opts.addStretch(1)
+        form.addLayout(opts)
+
+        # --- import button ---------------------------------------------------
+        self.import_btn = QtWidgets.QPushButton("Import Asset")
+        self.import_btn.setMinimumHeight(34)
+        self.import_btn.clicked.connect(self.on_import)
+        form.addWidget(self.import_btn)
+
+        # --- status ----------------------------------------------------------
+        self.status = QtWidgets.QLabel("Ready.")
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color: #9fb4c9;")
+        form.addWidget(self.status)
+
+        form.addStretch(1)
+
+    # ------------------------------------------------------------------ slots
+    def on_browse(self):
+        start = ""
+        cur = self.path_field.text().strip()
+        if cur and os.path.isdir(os.path.dirname(cur)):
+            start = os.path.dirname(cur)
+        path = hou.ui.selectFile(
+            start_directory=start or None,
+            title="Select FAB / Megascans asset JSON",
+            pattern="*.json",
+            chooser_mode=hou.fileChooserMode.Read,
+        )
+        if path:
+            self.path_field.setText(hou.expandString(path))
+            self.status.setText("Ready to import.")
+
+    def on_import(self):
+        lib = _load_lib(self.status)
+        if lib is None:
+            return
+        json_path = hou.expandString(self.path_field.text().strip())
+        if not json_path or not os.path.isfile(json_path):
+            self.status.setText("Pick a valid .json file first.")
+            return
+        folder = os.path.dirname(json_path)
+        self.status.setText("Importing\u2026")
+        QtWidgets.QApplication.processEvents()
+        try:
+            with hou.undos.group("FAB Import"):
+                result, rs = lib.import_asset(
+                    json_path, folder,
+                    lod=self.lod_spin.value(),
+                    obj_scale=self.scale_spin.value(),
+                    use_opacity={"Auto": None, "On": True, "Off": False}.get(
+                        self.opacity_combo.currentText(), None),
+                    separate_variants=self.separate_chk.isChecked(),
+                )
+            if isinstance(result, list):
+                where = "{} containers ({})".format(
+                    len(result), ", ".join(g.name() for g in result)) \
+                    if result else "no geo"
+            else:
+                where = result.path()
+            msg = "Imported {}  \u2192  {}".format(
+                os.path.basename(json_path), where)
+            if lib.BUILD_LOG:
+                msg += "   (see Python Shell for {} build note(s))".format(
+                    len(lib.BUILD_LOG))
+            self.status.setText(msg)
+        except Exception as e:
+            self.status.setText("Error: {}".format(e))
+
+
+def createInterface():
+    return FabImporterPanel()
+]]></script>
+    <help><![CDATA[
+FAB Importer
+============
+Browse to a FAB / Megascans asset .json and import the meshes + a Redshift
+material in one click. Requires fab_to_houdini.py on Houdini's Python path.
+]]></help>
+  </interface>
+</pythonPanelDocument>
