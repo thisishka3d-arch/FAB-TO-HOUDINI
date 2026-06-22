@@ -8,7 +8,6 @@ quirks.
 
 Built for and tested in **Houdini 21.0 (Python 3.11)** with **Redshift**.
 
-![example render](docs/example.jpg)
 <!-- Replace docs/example.jpg with a screenshot of your own result, or remove this line. -->
 
 ---
