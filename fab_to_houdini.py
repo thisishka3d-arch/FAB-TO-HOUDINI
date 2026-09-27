@@ -296,10 +296,59 @@ def report(asset: FabAsset) -> str:
 
 BUILD_LOG: list[str] = []
 
-# OCIO colour-space strings. Override these two if you use an ACES config
-# (e.g. "Utility - sRGB - Texture" and "Raw").
-CS_SRGB = "sRGB"
-CS_RAW = "Raw"
+# OCIO colour-space name candidates, resolved against the *active* OCIO config
+# at build time (see _resolve_colorspace). A bare "sRGB" is a valid role in
+# Houdini's older default configs but not in the ACES-based config Houdini 22
+# ships by default (there it's an alias: "sRGB - Texture" /
+# "Utility - sRGB - Texture" / "srgb_texture", resolving to the real name
+# "sRGB Encoded Rec.709 (sRGB)") -- Redshift otherwise warns
+# 'Color Space "sRGB" was not found'. Add your own config's name/alias here if
+# neither list matches.
+CS_SRGB_CANDIDATES = ["sRGB", "sRGB - Texture", "Utility - sRGB - Texture", "srgb_texture"]
+CS_RAW_CANDIDATES = ["Raw", "raw", "Utility - Raw"]
+
+_colorspace_cache: dict[tuple, str] = {}
+
+
+def _resolve_colorspace(candidates: list[str]) -> str:
+    """Return the first candidate name/alias that exists in the session's
+    active OCIO config (resolved to its canonical name), so Redshift doesn't
+    warn about an unrecognized color space. Falls back to the first candidate
+    unchanged if OCIO can't be queried (no $OCIO env, or PyOpenColorIO isn't
+    available) -- same defensive spirit as the parm/input binding below."""
+    key = tuple(candidates)
+    if key in _colorspace_cache:
+        return _colorspace_cache[key]
+    result = candidates[0]
+    try:
+        import hou
+        import PyOpenColorIO as OCIO
+        ocio_path = hou.getenv("OCIO")
+        if ocio_path:
+            config = OCIO.Config.CreateFromFile(ocio_path)
+            for name in candidates:
+                cs = config.getColorSpace(name)
+                if cs is not None:
+                    result = cs.getName()
+                    break
+            else:
+                BUILD_LOG.append(
+                    f"none of {candidates} found in active OCIO config; using {result!r}")
+    except Exception as e:
+        BUILD_LOG.append(f"OCIO colour space resolution skipped ({e}); using {result!r}")
+    _colorspace_cache[key] = result
+    return result
+
+# Material node type to build, keyed by the `material_type` argument.
+# "auto" tries OpenPBRMaterial first -- Redshift's current ubershader (default
+# for new material builders as of the 2026.x plugin line / Houdini 22) -- and
+# falls back to the classic StandardMaterial on older Redshift installs where
+# OpenPBRMaterial doesn't exist yet.
+MATERIAL_TYPE_CANDIDATES = {
+    "auto": ["redshift::OpenPBRMaterial", "redshift::StandardMaterial", "redshift::Material"],
+    "openpbr": ["redshift::OpenPBRMaterial"],
+    "standard": ["redshift::StandardMaterial", "redshift::Material"],
+}
 
 # Default LOD for an instancing library. LOD0 on this asset is up to ~200k tris
 # per clump -- far too heavy to scatter in the thousands. LOD1/LOD2 are sane.
@@ -391,13 +440,18 @@ def dump_interface(node) -> str:
 
 
 def build_redshift_material(asset: FabAsset, mat_context_path: str = "/mat",
-                            use_opacity=None):
-    """Build an RS Material Builder with a StandardMaterial wired from the maps.
+                            use_opacity=None, material_type: str = "auto"):
+    """Build an RS Material Builder wired from the maps.
     use_opacity: None = auto-detect from the asset (Open mesh + opacity map),
-    True/False = force on/off. Returns the redshift_vopnet."""
+    True/False = force on/off.
+    material_type: "auto" (OpenPBRMaterial if available, else StandardMaterial),
+    "openpbr", or "standard" -- see MATERIAL_TYPE_CANDIDATES.
+    Returns the redshift_vopnet."""
     import hou
     if use_opacity is None:
         use_opacity = asset.needs_cutout
+    cs_srgb = _resolve_colorspace(CS_SRGB_CANDIDATES)
+    cs_raw = _resolve_colorspace(CS_RAW_CANDIDATES)
     mat_ctx = hou.node(mat_context_path) or hou.node("/").createNode("matnet", "mat")
 
     safe = re.sub(r"\W+", "_", asset.name).strip("_") or asset.asset_id
@@ -409,8 +463,12 @@ def build_redshift_material(asset: FabAsset, mat_context_path: str = "/mat",
     if out is None:
         out = _create(builder, ["redshift_material"], "redshift_material1")
 
-    std = _create(builder, ["redshift::StandardMaterial", "redshift::Material"],
-                  "StandardMaterial")
+    candidates = MATERIAL_TYPE_CANDIDATES.get(material_type, MATERIAL_TYPE_CANDIDATES["auto"])
+    std = _create(builder, candidates, "Material")
+    # OpenPBRMaterial's layer parms follow the OpenPBR spec's own naming
+    # (specular_roughness, subsurface_*, geometry_*) rather than StandardMaterial's
+    # legacy names (refl_roughness, ms_*) -- branch on which type actually got made.
+    is_openpbr = std.type().name().endswith("OpenPBRMaterial")
 
     mm = asset.main_maps()
 
@@ -424,41 +482,58 @@ def build_redshift_material(asset: FabAsset, mat_context_path: str = "/mat",
         _set_parm(t, ["tex0_colorSpace", "tex0_color_space"], colorspace)
         return t
 
-    # base colour
-    bc = texnode("basecolor", CS_SRGB)
+    # base colour (same token, "base_color", on both StandardMaterial and
+    # OpenPBRMaterial -- confirmed against the installed Redshift 2026 plugin)
+    bc = texnode("basecolor", cs_srgb)
     if bc:
         _connect(std, ["base_color"], bc)
 
     # roughness (asset has a real roughness map; gloss also present if you'd
-    # rather invert it -- StandardMaterial has a 'gloss->roughness' invert toggle)
-    rg = texnode("roughness", CS_RAW)
+    # rather invert it -- both materials have a 'gloss->roughness' invert toggle)
+    rg = texnode("roughness", cs_raw)
     if rg:
-        _connect(std, ["refl_roughness"], rg)
+        rough_names = (["specular_roughness", "refl_roughness"] if is_openpbr
+                       else ["refl_roughness", "specular_roughness"])
+        _connect(std, rough_names, rg)
 
-    # normal -> RS Bump Map (Input Map Type = Tangent-Space Normal) -> bump_input.
-    # This is Redshift's preferred route; the standalone NormalMap node is the
-    # older back-compat path. Quixel ships OpenGL-convention normals -- if the
-    # surface reads inverted, flip green on the texture node.
-    ntex = texnode("normal", CS_RAW)
+    # normal -> RS Bump Map (Input Map Type = Tangent-Space Normal) -> the
+    # material's normal/bump input. This is Redshift's preferred route; the
+    # standalone NormalMap node is the older back-compat path. Quixel ships
+    # OpenGL-convention normals -- if the surface reads inverted, flip green on
+    # the texture node.
+    ntex = texnode("normal", cs_raw)
     if ntex:
         bump = _create(builder, ["redshift::BumpMap"], "bumpmap")
         _set_parm(bump, ["inputType", "input_map_type", "inputmaptype"], 1)  # 1 = Tangent-Space Normal
         _connect(bump, ["input", "bumpMap", "tex0"], ntex)
-        _connect(std, ["bump_input"], bump)
+        bump_input_names = (["geometry_normal", "bump_input"] if is_openpbr
+                            else ["bump_input", "geometry_normal"])
+        _connect(std, bump_input_names, bump)
 
-    # translucency -- leaf light transmission. The RS StandardMaterial has no
-    # dedicated translucency slot. Multiple-scatter subsurface (ms_*) is built
-    # for thick solids, so on thin blades a high weight reads as a flat blue
-    # SSS cast -- keep the weight low for a subtle backlit-leaf hint only.
-    tl = texnode("translucency", CS_RAW)
+    # translucency -- leaf light transmission. Multiple-scatter subsurface is
+    # built for thick solids, so on thin blades a high weight reads as a flat
+    # blue SSS cast -- keep the weight low for a subtle backlit-leaf hint only.
+    # StandardMaterial uses ms_color/ms_amount/ms_radius; OpenPBRMaterial uses
+    # subsurface_color/subsurface_weight/subsurface_radius.
+    if is_openpbr:
+        sss_color_names = ["subsurface_color", "ms_color"]
+        sss_amount_names = ["subsurface_weight", "ms_amount"]
+        sss_radius_names = ["subsurface_radius", "ms_radius"]
+        thin_names = ["geometry_thin_walled", "refr_thin_walled", "thin_walled"]
+    else:
+        sss_color_names = ["ms_color"]
+        sss_amount_names = ["ms_amount"]
+        sss_radius_names = ["ms_radius"]
+        thin_names = ["refr_thin_walled", "thin_walled"]
+    tl = texnode("translucency", cs_raw)
     if tl:
-        _connect(std, ["ms_color"], tl)
-        _set_parm(std, ["ms_amount"], TRANSLUCENCY_WEIGHT)
-        _set_parm(std, ["ms_radius"], 0.1)
+        _connect(std, sss_color_names, tl)
+        _set_parm(std, sss_amount_names, TRANSLUCENCY_WEIGHT)
+        _set_parm(std, sss_radius_names, 0.1)
     elif asset.translucency_tint:
-        _set_parm(std, ["ms_color"], asset.translucency_tint)
-        _set_parm(std, ["ms_amount"], TRANSLUCENCY_WEIGHT)
-    _set_parm(std, ["refr_thin_walled", "thin_walled"], 1)
+        _set_parm(std, sss_color_names, asset.translucency_tint)
+        _set_parm(std, sss_amount_names, TRANSLUCENCY_WEIGHT)
+    _set_parm(std, thin_names, 1)
 
     # surface -> output, routed through an RS Sprite cutout when the asset needs
     # it. The Sprite does a hard alpha clip (no semi-transparency), so foliage
@@ -470,7 +545,7 @@ def build_redshift_material(asset: FabAsset, mat_context_path: str = "/mat",
         if opm and opm.file_path:
             sprite = _create(builder, ["redshift::Sprite"], "sprite_cutout")
             _set_parm(sprite, ["tex0"], str(opm.file_path))
-            _set_parm(sprite, ["tex0_colorSpace", "tex0_color_space"], CS_RAW)
+            _set_parm(sprite, ["tex0_colorSpace", "tex0_color_space"], cs_raw)
             _set_parm(sprite, ["mode", "alphaSource"], 0)    # 0 = colour intensity
             _set_parm(sprite, ["threshold", "cutoff"], SPRITE_THRESHOLD)
             _connect(sprite, ["input", "Shader", "beauty", "shader"], std)
@@ -591,19 +666,22 @@ def import_asset(json_path: str, download_dir: str,
                  lod: int = DEFAULT_SCATTER_LOD, prefer_ext=None,
                  use_opacity=None,
                  obj_scale: float = DEFAULT_OBJ_SCALE,
-                 separate_variants: bool = False):
+                 separate_variants: bool = False,
+                 material_type: str = "auto"):
     """Top-level entry: parse -> resolve -> build material + geo.
     Run from Houdini's Python shell:
         import fab_to_houdini as f
         f.import_asset(r"C:/.../vczndjqja.json", r"C:/.../WildGrass")
     separate_variants=True makes one geo container per variation (for object-
     level instancers); otherwise all variations merge into one packed library.
+    material_type: "auto" (OpenPBRMaterial when the installed Redshift ships it,
+    else StandardMaterial), "openpbr", or "standard" -- forces one or the other.
     Returns (geo_or_list_of_geos, rs_material)."""
     BUILD_LOG.clear()
     asset = parse_fab_json(json_path)
     resolve_files(asset, download_dir, prefer_ext=prefer_ext or ["exr", "png", "jpg"])
     print(report(asset))
-    rs = build_redshift_material(asset, use_opacity=use_opacity)
+    rs = build_redshift_material(asset, use_opacity=use_opacity, material_type=material_type)
     if separate_variants:
         result = build_separate_variants(asset, rs_builder=rs, lod=lod,
                                          obj_scale=obj_scale)
@@ -621,7 +699,8 @@ def import_asset(json_path: str, download_dir: str,
 def browse_and_import(lod: int = DEFAULT_SCATTER_LOD,
                       obj_scale: float = DEFAULT_OBJ_SCALE,
                       use_opacity=None,
-                      separate_variants: bool = False):
+                      separate_variants: bool = False,
+                      material_type: str = "auto"):
     """Pop Houdini's file chooser, pick a FAB asset JSON, import everything.
     The asset folder is taken as the JSON's own folder. Bind this to a shelf
     tool or run from the Python Shell:  fab_to_houdini.browse_and_import()"""
@@ -637,7 +716,8 @@ def browse_and_import(lod: int = DEFAULT_SCATTER_LOD,
     folder = str(Path(path).parent)
     return import_asset(path, folder, lod=lod, use_opacity=use_opacity,
                         obj_scale=obj_scale,
-                        separate_variants=separate_variants)
+                        separate_variants=separate_variants,
+                        material_type=material_type)
 
 
 # --- CLI for standalone testing ----------------------------------------------

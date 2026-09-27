@@ -8,7 +8,8 @@
 FAB Importer -- Python Panel front end for fab_to_houdini.py
 
 Requires fab_to_houdini.py on Houdini's Python path, e.g. in
-   $HOUDINI_USER_PREF_DIR/python3.11libs/fab_to_houdini.py
+   $HOUDINI_USER_PREF_DIR/python3.13libs/fab_to_houdini.py   (Houdini 22.x)
+   $HOUDINI_USER_PREF_DIR/python3.11libs/fab_to_houdini.py   (Houdini 21.x)
 """
 import os
 import importlib
@@ -91,6 +92,19 @@ class FabImporterPanel(QtWidgets.QWidget):
         opts.addStretch(1)
         form.addLayout(opts)
 
+        # --- second options row ----------------------------------------------
+        opts2 = QtWidgets.QHBoxLayout()
+        opts2.addWidget(QtWidgets.QLabel("Material:"))
+        self.material_combo = QtWidgets.QComboBox()
+        self.material_combo.addItems(["Auto", "OpenPBR", "Standard"])
+        self.material_combo.setToolTip(
+            "Auto builds an OpenPBRMaterial on Redshift builds that ship it "
+            "(Houdini 22 / Redshift 2026.x+), falling back to the classic "
+            "StandardMaterial otherwise. OpenPBR/Standard force one or the other.")
+        opts2.addWidget(self.material_combo)
+        opts2.addStretch(1)
+        form.addLayout(opts2)
+
         # --- import button ---------------------------------------------------
         self.import_btn = QtWidgets.QPushButton("Import Asset")
         self.import_btn.setMinimumHeight(34)
@@ -141,6 +155,7 @@ class FabImporterPanel(QtWidgets.QWidget):
                     use_opacity={"Auto": None, "On": True, "Off": False}.get(
                         self.opacity_combo.currentText(), None),
                     separate_variants=self.separate_chk.isChecked(),
+                    material_type=self.material_combo.currentText().lower(),
                 )
             if isinstance(result, list):
                 where = "{} containers ({})".format(
